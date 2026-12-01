@@ -219,6 +219,7 @@ class StartController:
                     return False
             else:
                 logger.info('windows.start_exe is False, skip start_device')
+                self.resize_to_requested_size()
             self.check_auto_hdr()
             self.check_gpu_driver_post_processing()
 
@@ -359,6 +360,11 @@ class StartController:
                 return False
         if not self._wait_until_device_ready(refresh_first=not initial_refresh_done):
             return False
+        # Popups in the child session (from Windows or other apps) can take the foreground;
+        # tasks start with the game in front.
+        window = og.device_manager.hwnd_window
+        if window is not None and getattr(window, 'is_child_session', False) and not window.bring_to_front():
+            logger.warning('could not bring the game window in front in the child session')
         communicate.starting_emulator.emit(True, None, 0)
         return True
 
@@ -393,6 +399,8 @@ class StartController:
                 return False
         elif not self._wait_until_device_ready(refresh_first=not initial_refresh_done):
             return False
+        # Here rather than in _do_start: tasks that restart the game call start_device directly.
+        self.resize_to_requested_size()
         communicate.starting_emulator.emit(True, None, 0)
         return True
 
@@ -455,6 +463,31 @@ class StartController:
                 None,
                 None,
             )
+
+    def resize_to_requested_size(self):
+        """Apply the ``--resize WIDTHxHEIGHT`` command line argument once the game is ready."""
+        args = getattr(getattr(og, 'ok', None), 'args', None) or {}
+        size = args.get('resize')
+        if not size:
+            return None
+        capture_method = og.device_manager.capture_method
+        if not isinstance(capture_method, BaseWindowsCaptureMethod) or capture_method.hwnd_window is None:
+            logger.warning(f'--resize {size[0]}x{size[1]} ignored, the capture method is not a Windows window')
+            return False
+        hwnd_window = capture_method.hwnd_window
+        # A game resets its own resolution at times (a few seconds after launch, after login),
+        # so keep the requested size in force for the whole run, not only now.
+        hwnd_window.enforce_size(size)
+        if hwnd_window.width == size[0] and hwnd_window.height == size[1]:
+            logger.info(f'--resize: window is already {size[0]}x{size[1]}')
+            return True
+        logger.info(f'--resize: resizing game window from {hwnd_window.width}x{hwnd_window.height} '
+                    f'to {size[0]}x{size[1]}')
+        success = bool(hwnd_window.try_resize_to([size], force=True))
+        if not success:
+            alert_error(self.tr('Resize game window to {size} failed!').format(size=f'{size[0]}x{size[1]}'),
+                        tray=True)
+        return success
 
     def check_resolution(self, frame=None):
         error = None

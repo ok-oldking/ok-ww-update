@@ -17,6 +17,13 @@ from ok.device.capture_methods.bitblt_utils import get_crop_point
 
 logger = Logger.get_logger(__name__)
 
+# --resize enforcement (see HwndWindow.check_enforced_size), in seconds.
+ENFORCE_SETTLE_TIME = 1  # a wrong frame size must last this long before resizing
+ENFORCE_MIN_INTERVAL = 2  # first interval between resizes, doubled after each one
+ENFORCE_MAX_INTERVAL = 60
+ENFORCE_STABLE_TIME = 30  # size held this long after a resize: back to the first interval
+
+
 class HwndWindow:
 
     def __init__(self, exit_event, title, exe_name=None, frame_width=0, frame_height=0, player_id=-1, hwnd_class=None,
@@ -64,6 +71,13 @@ class HwndWindow:
         self.pos_valid = False
         self._hwnd_title = ""
         self.monitors_bounds = get_monitors_bounds()
+        # Size requested with --resize, kept in force by check_enforced_size (see enforce_size).
+        self._enforced_size = None
+        self._enforce_mismatch_since = 0
+        self._enforce_last_resize = 0
+        self._enforce_interval = ENFORCE_MIN_INTERVAL
+        self._frame_size = None
+        self._frame_size_time = 0
         self.mute_option = global_config.get_config(basic_options)
         self.global_config = global_config
         self.mute_option.validator = self.validate_mute_config
@@ -141,8 +155,13 @@ class HwndWindow:
         logger.warning(f'bring_to_front failed: {", ".join(errors)}')
         return False
 
-    def try_resize_to(self, resize_to):
-        if not self.global_config.get_config('Basic Options').get('Auto Resize Game Window'):
+    def try_resize_to(self, resize_to, force=False):
+        """Resize the client area to the first size in ``resize_to`` that fits the screen.
+
+        ``force`` ignores the "Auto Resize Game Window" option, for explicit requests
+        such as the ``--resize`` command line argument.
+        """
+        if not force and not self.global_config.get_config('Basic Options').get('Auto Resize Game Window'):
             return False
         if self.hwnd and self.window_width > 0:
             show_title_bar(self.hwnd)
@@ -168,6 +187,67 @@ class HwndWindow:
                     return True
                 else:
                     logger.error(f'resize hwnd failed: {self.width}x{self.height}')
+
+    def enforce_size(self, size):
+        """Keep the client area at ``size`` (width, height) for the rest of the run.
+
+        Games reset their own resolution at times (a starting game once its renderer is up, again
+        after login or a loading screen), undoing a resize. While enforced, captured frames of
+        another size make check_enforced_size resize the window back, with a growing interval
+        between attempts so a game that keeps switching back is not fought in a tight loop.
+        """
+        self._enforced_size = (int(size[0]), int(size[1]))
+        self._enforce_mismatch_since = 0
+        self._enforce_last_resize = time.time()
+        self._enforce_interval = ENFORCE_MIN_INTERVAL
+        self._frame_size = None
+        logger.info(f'enforce window size {size[0]}x{size[1]}')
+
+    def report_frame_size(self, width, height, now=None):
+        """Called with the size of every captured frame; check_enforced_size acts on it."""
+        self._frame_size = (int(width), int(height))
+        self._frame_size_time = time.time() if now is None else now
+
+    def check_enforced_size(self, now=None):
+        """Resize back to the enforced size when captured frames have the wrong size.
+
+        A resize happens only when the latest frame (captured after the last resize) and the
+        window's client area both differ from the enforced size, the mismatch has lasted
+        ENFORCE_SETTLE_TIME (the game may be switching modes), and the interval since the last
+        resize has passed. The interval doubles after each resize up to ENFORCE_MAX_INTERVAL and
+        drops back to ENFORCE_MIN_INTERVAL once the size has held for ENFORCE_STABLE_TIME.
+        Returns True if it resized.
+        """
+        size = self._enforced_size
+        if size is None:
+            return False
+        now = time.time() if now is None else now
+        if not self.hwnd or not self.exists or self.window_width <= 0:
+            self._enforce_mismatch_since = 0
+            return False
+        frame_size = self._frame_size
+        fresh = frame_size is not None and self._frame_size_time > self._enforce_last_resize
+        # Frames may be cropped from the client area: only act when resizing can change something.
+        if not fresh or frame_size == size or (self.client_width, self.client_height) == size:
+            self._enforce_mismatch_since = 0
+            if (self._enforce_interval > ENFORCE_MIN_INTERVAL
+                    and now - self._enforce_last_resize >= ENFORCE_STABLE_TIME):
+                self._enforce_interval = ENFORCE_MIN_INTERVAL
+            return False
+        if not self._enforce_mismatch_since:
+            self._enforce_mismatch_since = now
+            return False
+        if (now - self._enforce_mismatch_since < ENFORCE_SETTLE_TIME
+                or now - self._enforce_last_resize < self._enforce_interval):
+            return False
+        logger.warning(f'captured frame is {frame_size[0]}x{frame_size[1]}, resize window back to '
+                       f'{size[0]}x{size[1]} (next retry after {self._enforce_interval:g}s at the earliest)')
+        self._enforce_last_resize = now
+        self._enforce_mismatch_since = 0
+        try:
+            return bool(self.try_resize_to([size], force=True))
+        finally:
+            self._enforce_interval = min(self._enforce_interval * 2, ENFORCE_MAX_INTERVAL)
 
     def update_window(self, title, exe_name, frame_width, frame_height, player_id=-1, hwnd_class=None,
                       top_hwnd_class=None):
@@ -196,6 +276,10 @@ class HwndWindow:
         try:
             while not self.app_exit_event.is_set() and not self.stop_event.is_set():
                 self.do_update_window_size()
+                try:
+                    self.check_enforced_size()
+                except Exception as error:
+                    logger.error(f'check_enforced_size exception: {error}')
                 time.sleep(0.2)
             if self.hwnd and self.mute_option.get('Mute Game while in Background'):
                 logger.info(f'exit reset mute state to 0')
