@@ -1338,12 +1338,14 @@ def _parse_app_config_without_yaml(text):
     """Read pyappify.yml when PyYAML is not installed.
 
     Only what the launcher reads is supported: top-level ``key: value`` scalars
-    and a ``profiles`` list of flat ``key: value`` entries.
+    and a ``profiles`` list of ``key: value`` entries. Mappings and lists nested
+    in a profile (such as ``update:``) are skipped.
     """
     config = {}
     profiles = []
     in_profiles = False
-    profile_indent = None
+    list_indent = None  # column of the "- " that starts each profile
+    key_indent = None   # column of the current profile's keys
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
@@ -1358,17 +1360,32 @@ def _parse_app_config_without_yaml(text):
             continue
         if not in_profiles:
             continue
+        line_indent = indent
         if stripped.startswith("- ") or stripped == "-":
+            if list_indent is None:
+                list_indent = indent
+            if indent > list_indent:
+                continue  # an item of a list nested in a profile
+            if indent < list_indent:
+                continue
             profiles.append({})
-            profile_indent = indent
-            stripped = stripped[1:].strip()
+            after_dash = raw_line.lstrip()[1:]
+            stripped = after_dash.strip()
+            key_indent = None
             if not stripped:
                 continue
-        elif profile_indent is None or indent <= profile_indent:
+            line_indent = indent + 1 + len(after_dash) - len(after_dash.lstrip())
+        if not profiles or ":" not in stripped:
             continue
-        if profiles and ":" in stripped:
-            key, value = stripped.split(":", 1)
-            profiles[-1][key.strip()] = _parse_scalar(value)
+        if key_indent is None:
+            key_indent = line_indent
+        if line_indent != key_indent:
+            continue  # inside a mapping nested in a profile, such as update:
+        key, value = stripped.split(":", 1)
+        value = _parse_scalar(value)
+        if value.startswith("#"):
+            value = ""
+        profiles[-1][key.strip()] = value
     config["profiles"] = profiles
     return config
 
