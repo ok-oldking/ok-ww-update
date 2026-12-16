@@ -36,13 +36,16 @@ from . import _process, package_range
 from ._state import get_logger
 from .versions import is_greater_version, is_release_version, sort_version_tags
 
-PACKAGE_FILE = "pyappify-package.json"
+from ._package_install import (
+    PACKAGE_FILE, UPDATE_DIR, PACKAGE_DIR_ENV, PackageUpdateError, find_app_dir,
+    installed_version, is_package_install, read_package, remove_leftovers,
+)
+
+PORTABLE_LAUNCHER_API = 1
 SETTINGS_FILE = "update-settings.json"
-UPDATE_DIR = ".update"
 JOB_FILE = "package-job.json"
 APPLY_SCRIPT = "package_apply.py"
 CHANGES_FILE = "changes.json"
-PACKAGE_DIR_ENV = "PYAPPIFY_PACKAGE_DIR"
 SOURCE_ENV = "PYAPPIFY_UPDATE_SOURCE"
 CDK_ENV = "PYAPPIFY_MIRRORCHYAN_CDK"
 
@@ -73,10 +76,6 @@ CHUNK = 1024 * 256
 APP_EXIT_TIMEOUT_SECONDS = 10
 
 
-class PackageUpdateError(RuntimeError):
-    """An update package cannot be listed, downloaded or prepared."""
-
-
 class MirrorChyanError(PackageUpdateError):
     def __init__(self, code, message):
         super().__init__(message)
@@ -86,54 +85,51 @@ class MirrorChyanError(PackageUpdateError):
 # --- the installed package ----------------------------------------------------
 
 
-def find_app_dir(environ=None, executable=None):
-    """The app folder holding pyappify-package.json, or None for other installs."""
-    environ = os.environ if environ is None else environ
-    candidates = []
-    if environ.get(PACKAGE_DIR_ENV):
-        candidates.append(environ[PACKAGE_DIR_ENV])
-    executable = executable or sys.executable
-    if executable:
-        # data/apps/<name>/python/python.exe (Windows) or python/bin/python.
-        python_dir = os.path.dirname(os.path.abspath(executable))
-        candidates.append(os.path.dirname(python_dir))
-        candidates.append(os.path.dirname(os.path.dirname(python_dir)))
-    for candidate in candidates:
-        if candidate and os.path.isfile(os.path.join(candidate, PACKAGE_FILE)):
-            return os.path.abspath(candidate)
-    return None
+def install_portable_launcher(previous_hashes=()):
+    """Promote a verified launcher after a legacy update.
 
+    Supply only trusted SHA-256 hashes of older builds of this app. The normal
+    applier handles later upgrades using the previous manifest instead.
+    """
+    from . import package_apply
 
-def is_package_install():
-    return find_app_dir() is not None
-
-
-def read_package(app_dir=None):
-    app_dir = app_dir or find_app_dir()
+    app_dir = find_app_dir()
     if not app_dir:
-        raise PackageUpdateError("This app was not installed from an update package")
-    with open(os.path.join(app_dir, PACKAGE_FILE), "r", encoding="utf-8-sig") as source:
-        return json.load(source)
+        return False
+    # The normal applier maintains existing launchers. Avoid reading a large
+    # manifest on every launch once a legacy migration has completed.
+    target = package_apply.launcher_path(app_dir)
+    if not target:
+        return False
+    stamp = os.path.join(app_dir, UPDATE_DIR, "launcher-migrated.json")
 
+    def migration_key():
+        info = os.stat(target)
+        return [list(previous_hashes), info.st_size, info.st_mtime_ns, info.st_ino]
 
-def installed_version(app_dir=None):
-    """The installed version, or None when the app is no package install."""
-    app_dir = app_dir or find_app_dir()
-    if not app_dir:
-        return None
+    if os.path.lexists(target):
+        if not previous_hashes:
+            return False
+        try:
+            if package_apply.read_json(stamp) == migration_key():
+                return False
+        except (OSError, ValueError):
+            pass
+    package = read_package(app_dir)
+    if not package.get("files", {}).get(package_apply.PORTABLE_LAUNCHER):
+        return False
     try:
-        return read_package(app_dir).get("version") or None
-    except (OSError, ValueError):
-        return None
-
-
-def remove_leftovers(app_dir=None):
-    """Delete files a previous update could not delete while they were in use."""
-    app_dir = app_dir or find_app_dir()
-    if app_dir and os.path.isfile(os.path.join(app_dir, UPDATE_DIR, "leftovers.json")):
-        from . import package_apply
-
-        package_apply.remove_leftovers(app_dir)
+        installed = package_apply.sync_launcher(app_dir, package, previous_hashes)
+        if previous_hashes and os.path.isfile(target):
+            try:
+                os.makedirs(os.path.dirname(stamp), exist_ok=True)
+                with open(stamp, "w", encoding="utf-8") as output:
+                    json.dump(migration_key(), output)
+            except OSError:
+                pass  # A read-only installation can repeat the check next time.
+        return installed
+    except package_apply.ApplyError as error:
+        raise PackageUpdateError(str(error)) from error
 
 
 # --- settings: chosen source and MirrorChyan CDK -------------------------------
@@ -548,6 +544,9 @@ def _package_plan(app_dir, package, version, timeout):
                 errors.append("{} offers {}, not {}".format(source["type"], index.get("version"), version))
                 continue
             notes = notes or _note_lines(index.get("notes"))
+            for field in ("format", "app", "profile", "platform"):
+                if field in index and index[field] != package.get(field):
+                    raise PackageUpdateError("Update index has a different {}".format(field))
             delta = next((item for item in index.get("deltas") or [] if item.get("from") == current), None)
             if delta:
                 plan.append((_join_url(base, delta["file"]), delta.get("sha256"), "incremental", source["type"],
@@ -568,12 +567,12 @@ def _package_plan(app_dir, package, version, timeout):
     return plan, notes
 
 
-def _fits_installed(app_dir, package, package_path):
+def _fits_installed(app_dir, package, package_path, version):
     """Whether an incremental package's base files match what is installed."""
     from . import package_apply
 
     with zipfile.ZipFile(package_path) as zip_file:
-        writes, deletes, _dirs, _new, incremental = package_apply.plan_changes(zip_file, package)
+        writes, deletes, _dirs, _new, incremental = package_apply.plan_changes(zip_file, package, version)
     if not incremental:
         return True
     try:
@@ -601,7 +600,7 @@ def _console_python():
 
 
 def update_to_version(version, timeout=300, exit_event=None, language=None, start=True,
-                      relaunch=None, pid=None):
+                      relaunch=None, pid=None, repair=False):
     """Download the package for ``version`` and start the applier.
 
     The app must exit for the files to be replaced; the applier stops it after
@@ -616,6 +615,10 @@ def update_to_version(version, timeout=300, exit_event=None, language=None, star
     remove_leftovers(app_dir)
 
     plan, notes = _package_plan(app_dir, package, version, timeout)
+    if repair:
+        plan = [item for item in plan if item[2] == "full"]
+        if not plan:
+            raise PackageUpdateError("No full package available for repair")
     chosen = None
     full_fallback = None
     errors = []
@@ -651,9 +654,15 @@ def update_to_version(version, timeout=300, exit_event=None, language=None, star
             except (PackageUpdateError, urllib.error.URLError, OSError) as error:
                 errors.append("{} {}: {}".format(source, kind, error))
                 continue
-        if kind == "incremental" and not _fits_installed(app_dir, package, target):
-            errors.append("incremental package does not fit the installed files")
-            continue
+        if kind == "incremental":
+            from .package_apply import ApplyError
+            try:
+                if not _fits_installed(app_dir, package, target, version):
+                    errors.append("incremental package does not fit the installed files")
+                    continue
+            except (ApplyError, zipfile.BadZipFile, ValueError) as error:
+                errors.append("invalid incremental package: {}".format(error))
+                continue
         chosen = (target, kind)
     if chosen is None:
         raise PackageUpdateError("Cannot download {} ({})".format(version, "; ".join(errors)))
@@ -662,6 +671,7 @@ def update_to_version(version, timeout=300, exit_event=None, language=None, star
         "app_dir": app_dir,
         "version": version,
         "previous_version": current,
+        "repair": repair,
         "package_path": chosen[0],
         "kind": chosen[1],
         "full_fallback": full_fallback,
@@ -709,6 +719,7 @@ def main(argv=None):
     import argparse
 
     parser = argparse.ArgumentParser(prog="python -m pyappify.package_update")
+    parser.add_argument("--repair", action="store_true", help="verify and repair managed files using the full ZIP")
     parser.add_argument("--list", action="store_true", help="only list versions")
     parser.add_argument("--version", help="update to this version instead of the newest")
     parser.add_argument("--source", choices=SOURCE_TYPES, help="use this update source first")
@@ -730,7 +741,7 @@ def main(argv=None):
         print("  {:<20} {}".format(entry["version"], entry["relation"]))
     if args.list:
         return 0
-    target = args.version or next((entry["version"] for entry in entries if entry["relation"] == "newer"), None)
+    target = args.version or (current if args.repair else None) or next((entry["version"] for entry in entries if entry["relation"] == "newer"), None)
     if not target:
         print("The app is up to date.")
         return 0
@@ -749,7 +760,7 @@ def main(argv=None):
         relaunch = {"argv": [os.environ.get("ComSpec", "cmd.exe"), "/c", os.path.abspath(args.run_cmd)],
                     "cwd": os.path.dirname(os.path.abspath(args.run_cmd)), "pythonpath": None}
     # This console is not the app: the applier need not wait for it.
-    result = update_to_version(target, relaunch=relaunch, pid=0)
+    result = update_to_version(target, relaunch=relaunch, pid=0, repair=args.repair)
     print("Downloaded the {} package. The updater window applies it.".format(result["package"]))
     return 0
 

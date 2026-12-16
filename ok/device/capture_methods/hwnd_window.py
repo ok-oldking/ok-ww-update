@@ -10,7 +10,8 @@ from ok.core.events import communicate
 from ok.core.notifications import alert_info
 from ok.util.GlobalConfig import basic_options
 from ok.util.logger import Logger
-from ok.util.window import show_title_bar, get_window_bounds, resize_window, is_foreground_window, find_hwnd
+from ok.util.window import (show_title_bar, hide_title_bar, set_window_style, get_window_bounds, resize_window,
+                            is_foreground_window, find_hwnd)
 
 from ok.device.capture_methods.base import BaseWindowsCaptureMethod
 from ok.device.capture_methods.bitblt_utils import get_crop_point
@@ -22,6 +23,13 @@ ENFORCE_SETTLE_TIME = 1  # a wrong frame size must last this long before resizin
 ENFORCE_MIN_INTERVAL = 2  # first interval between resizes, doubled after each one
 ENFORCE_MAX_INTERVAL = 60
 ENFORCE_STABLE_TIME = 30  # size held this long after a resize: back to the first interval
+
+# Back off repeated background mute polls only. Unmute can be a one-off
+# request when the user changes settings or closes the app.
+AUDIO_UNAVAILABLE_RETRY_SECONDS = 60.0
+_E_NOTFOUND = -2147023728  # HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+_audio_retry_after = {}
+_audio_retry_lock = threading.Lock()
 
 
 class HwndWindow:
@@ -78,6 +86,8 @@ class HwndWindow:
         self._enforce_interval = ENFORCE_MIN_INTERVAL
         self._frame_size = None
         self._frame_size_time = 0
+        # (hwnd, style, ex_style) from before try_resize_to made the window borderless.
+        self._style_before_borderless = None
         self.mute_option = global_config.get_config(basic_options)
         self.global_config = global_config
         self.mute_option.validator = self.validate_mute_config
@@ -183,35 +193,63 @@ class HwndWindow:
     def try_resize_to(self, resize_to, force=False):
         """Resize the client area to the first size in ``resize_to`` that fits the screen.
 
+        A size fits when the window, with its title bar and border, fits the screen. When no size
+        fits that way, the window is made borderless for the first size the screen can hold.
+
         ``force`` ignores the "Auto Resize Game Window" option, for explicit requests
         such as the ``--resize`` command line argument.
         """
         if not force and not self.global_config.get_config('Basic Options').get('Auto Resize Game Window'):
             return False
-        if self.hwnd and self.window_width > 0:
+        if not (self.hwnd and self.window_width > 0):
+            return False
+        self._show_window_frame()
+        screen_width = win32api.GetSystemMetrics(0)
+        screen_height = win32api.GetSystemMetrics(1)
+        x, y, window_width, window_height, width, height, scaling = get_window_bounds(self.hwnd)
+        title_height = window_height - height
+        border = window_width - width
+        logger.info(f'try_resize_to {x, y, window_width, window_height, width, height, scaling} ')
+        for resolution in resize_to:
+            if screen_width >= border + resolution[0] and screen_height >= title_height + resolution[1]:
+                return self._resize_window(resolution[0] + border, resolution[1] + title_height)
+        sizes = ', '.join(f'{w}x{h}' for w, h in resize_to)
+        for resolution in resize_to:
+            if screen_width >= resolution[0] and screen_height >= resolution[1]:
+                logger.info(f'{resolution[0]}x{resolution[1]} with the {border}x{title_height} window frame does not '
+                            f'fit the {screen_width}x{screen_height} screen, hiding the title bar')
+                if not self._hide_window_frame():
+                    return False
+                x, y, window_width, window_height, width, height, scaling = get_window_bounds(self.hwnd)
+                return self._resize_window(resolution[0] + window_width - width,
+                                           resolution[1] + window_height - height)
+        logger.warning(f'try_resize_to: none of {sizes} fits the {screen_width}x{screen_height} screen')
+        return False
+
+    def _resize_window(self, window_width, window_height):
+        resize_window(self.hwnd, window_width, window_height)
+        self.do_update_window_size()
+        if self.window_height == window_height and self.window_width == window_width:
+            logger.info(f'resize hwnd success to {self.width}x{self.height}')
+            return True
+        logger.error(f'resize hwnd failed: {self.width}x{self.height}')
+        return False
+
+    def _hide_window_frame(self):
+        previous = hide_title_bar(self.hwnd)
+        if previous is None:
+            return False
+        self._style_before_borderless = (self.hwnd, *previous)
+        return True
+
+    def _show_window_frame(self):
+        """Give the window its title bar back, with the frame it had before a borderless resize."""
+        saved = self._style_before_borderless
+        self._style_before_borderless = None
+        if saved is not None and saved[0] == self.hwnd:
+            set_window_style(*saved)
+        else:
             show_title_bar(self.hwnd)
-            screen_width = win32api.GetSystemMetrics(0)
-            screen_height = win32api.GetSystemMetrics(1)
-            x, y, window_width, window_height, width, height, scaling = get_window_bounds(self.hwnd)
-            title_height = window_height - height
-            logger.info(f'try_resize_to {x, y, window_width, window_height, width, height, scaling} ')
-            border = window_width - width
-            resize_width = 0
-            resize_height = 0
-            for resolution in resize_to:
-                if screen_width >= border + resolution[0] and screen_height >= title_height + resolution[
-                    1]:
-                    resize_width = resolution[0] + border
-                    resize_height = resolution[1] + title_height
-                    break
-            if resize_width > 0:
-                resize_window(self.hwnd, resize_width, resize_height)
-                self.do_update_window_size()
-                if self.window_height == resize_height and self.window_width == resize_width:
-                    logger.info(f'resize hwnd success to {self.width}x{self.height}')
-                    return True
-                else:
-                    logger.error(f'resize hwnd failed: {self.width}x{self.height}')
 
     def enforce_size(self, size):
         """Keep the client area at ``size`` (width, height) for the rest of the run.
@@ -542,17 +580,60 @@ def get_mute_state(hwnd):
         return 0
 
 
+def _audio_not_found(error):
+    return (getattr(error, 'hresult', None) == _E_NOTFOUND
+            or getattr(error, 'winerror', None) == _E_NOTFOUND
+            or isinstance(error, OSError) and error.errno == _E_NOTFOUND)
+
+
+def _missing_audio_endpoint(audio, error):
+    # GetAllSessions can also fail while enumerating individual sessions.
+    # Confirm the default render endpoint itself is missing.
+    if not _audio_not_found(error):
+        return False
+    try:
+        return audio.GetSpeakers() is None
+    except Exception as probe_error:
+        if _audio_not_found(probe_error):
+            return True
+        raise
+
+
+def _mute_sessions(audio, target, mute):
+    now = time.monotonic()
+    with _audio_retry_lock:
+        for key, deadline in list(_audio_retry_after.items()):
+            if deadline <= now:
+                del _audio_retry_after[key]
+        if mute and target in _audio_retry_after:
+            return ()
+
+    try:
+        sessions = audio.GetAllSessions()
+    except Exception as error:
+        if not _missing_audio_endpoint(audio, error):
+            raise
+        with _audio_retry_lock:
+            if target in _audio_retry_after:
+                return ()
+            _audio_retry_after[target] = now + AUDIO_UNAVAILABLE_RETRY_SECONDS
+        logger.warning(f"No default audio endpoint, skip mute for {target}. Exception: {error}")
+        return ()
+
+    with _audio_retry_lock:
+        _audio_retry_after.pop(target, None)
+    return sessions
+
 
 def set_mute_state(hwnd, mute):
     try:
         from pycaw.api.audioclient import ISimpleAudioVolume
         from pycaw.utils import AudioUtilities
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
-        sessions = AudioUtilities.GetAllSessions()
-        for session in sessions:
+        for session in _mute_sessions(AudioUtilities, (hwnd, pid), mute):
             if session.Process and session.Process.pid == pid:
                 volume = session._ctl.QueryInterface(ISimpleAudioVolume)
                 volume.SetMute(mute, None)
                 break
     except Exception as e:
-        logger.warning(f"No default audio endpoint, skip mute. Exception: {e}")
+        logger.warning(f"set_mute_state failed for hwnd={hwnd}, mute={mute}: {e}")

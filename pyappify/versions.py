@@ -133,6 +133,8 @@ def is_supported_pyappify_version(version):
         return False
 
     normalized = version[1:] if version.startswith("v") else version
+    if re.fullmatch(r"2\.\d+\.\d+-beta\.\d+", normalized):
+        return True
     parts = normalized.split(".")
     if not parts or any(not part.isdigit() for part in parts):
         return False

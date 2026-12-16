@@ -47,6 +47,12 @@ def find_pyappify_executable(start_dir=None, environ=None):
     if apps_directory.name.casefold() != "apps" or data_directory.name.casefold() != "data":
         return None
 
+    # Portable EXEs only start Python. Keep the package or standalone updater
+    # even when a CMD starts the app without the EXE's environment.
+    if any((working_directory.parent / marker).is_file() for marker in
+           ("pyappify-package.json", "pyappify-portable.json")):
+        return None
+
     app_root = data_directory.parent
     executable_name = "{}.exe".format(app_name)
     search_directories = []

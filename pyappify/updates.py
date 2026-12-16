@@ -6,7 +6,7 @@ With the PyAppify launcher present, requests go to the launcher. Without it
 """
 import os
 
-from . import _process, launcher, package_update, standalone, pip_index
+from . import _process, launcher, _package_install, standalone, pip_index
 from .pip_index import PIP_INDEX_URLS
 from ._state import pkg
 from .versions import is_supported_pyappify_version
@@ -28,7 +28,7 @@ def is_local_checkout():
     Such a checkout also lists its default branch, local branches and pull
     requests as versions when ``release_only`` is false.
     """
-    if uses_launcher() or _is_python_test() or package_update.is_package_install():
+    if uses_launcher() or _is_python_test() or _package_install.is_package_install():
         return False
     return standalone.is_plain_checkout()
 
@@ -51,7 +51,8 @@ def get_version_list(
                 "PyAppify does not support checking for updates for "
                 f"pyappify_version: {pyappify_version}"
             )
-    elif not _is_python_test() and package_update.is_package_install():
+    elif not _is_python_test() and _package_install.is_package_install():
+        from . import package_update
         return package_update.get_version_list(
             number_versions, release_only, timeout=timeout, exit_event=exit_event
         )
@@ -98,7 +99,8 @@ def update_to_version(version, timeout=300, exit_event=None, language=None):
     if _is_python_test():
         _process._raise_if_exit_requested(exit_event)
         return {"updated": True, "version": version, "mocked": True}
-    if not uses_launcher() and package_update.is_package_install():
+    if not uses_launcher() and _package_install.is_package_install():
+        from . import package_update
         return package_update.update_to_version(
             version, timeout=timeout, exit_event=exit_event, language=language
         )

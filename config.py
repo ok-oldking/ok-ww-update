@@ -9,7 +9,7 @@ from src.task.process_feature import process_feature
 from src.task.redeem_codes import codes_active
 from src.task.task_icons import task_icon
 
-version = "v3.8.30"
+version = "v3.8.31"
 
 
 def _find_most_recently_run_pc_exe():
@@ -157,6 +157,19 @@ monthly_card_config_option = ConfigOption('Monthly Card Config', {
     'Monthly Card Time': 'Your computer\'s local time when the monthly card will popup, hour in (1-24)'
 })
 
+cloud_config_option = ConfigOption('Cloud Game', {
+    'Compat Mode': False,
+    'Screen Resolution': '1920x1080',
+}, config_type={
+    'Screen Resolution': {
+        'type': 'drop_down',
+        'options': ['1920x1080', '1600x900', '1280x720'],
+    },
+}, config_description={
+    'Compat Mode': 'Limit cloud ESC presses to 5 per 10 seconds and 3 per 15 seconds while returning to the main screen.',
+    'Screen Resolution': 'Browser viewport size. Restart OK-WW to apply.',
+})
+
 config = {
     'debug': False,  # Optional, default: False
     'custom_tasks': True,
@@ -179,7 +192,7 @@ config = {
     'config_folder': 'configs',
     'blur_area': blur_area,
     'gui_icon': 'icons/icon.png',
-    'global_configs': [basic_config_option, key_config_option, char_config_option, monthly_card_config_option],
+    'global_configs': [basic_config_option, key_config_option, char_config_option, monthly_card_config_option, cloud_config_option],
     'ocr': {
         'lib': 'onnxocr',
         'auto_simplify': True,
@@ -279,7 +292,6 @@ config = {
 """,
     'screenshots_folder': "screenshots",
     'gui_title': 'OK-WW',  # Optional
-    'mirrorchyan_rid': 'okww',  # MirrorChyan resource: the full zip's About page takes a CDK for MirrorChyan updates
     'game_name': 'Wuthering Waves',
     # 'coco_feature_folder': get_path(__file__, 'assets/coco_feature'),  # required if using feature detection
     'log_file': 'logs/ok-ww.log',  # Optional, auto rotating every day

@@ -42,6 +42,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -63,6 +64,72 @@ PROTECTED_TOP_LEVEL = {UPDATE_DIR, "repo", "app.json", "update-settings.json"}
 
 class ApplyError(RuntimeError):
     pass
+
+
+class RecoveryRequired(ApplyError):
+    """The previous installation couldn't be restored completely."""
+
+
+PORTABLE_LAUNCHER = "pyappify-launcher.exe"
+
+
+def launcher_path(app_dir, package=None):
+    """Derive the only permitted root target from the installed folder layout."""
+    directory = os.path.realpath(app_dir)
+    apps, name = os.path.split(directory)
+    data = os.path.dirname(apps)
+    if os.path.basename(apps).lower() != "apps" or os.path.basename(data).lower() != "data":
+        return None
+    if package is not None and (package.get("platform") != "win32" or package.get("app") != name):
+        return None
+    root = os.path.dirname(data)
+    if not os.path.isfile(os.path.join(root, name + ".cmd")):
+        return None
+    return os.path.join(root, name + ".exe")
+
+
+def sync_launcher(app_dir, package, previous_hashes=()):
+    """Last step of a verified update. Never replace an unrecognized root file."""
+    target = launcher_path(app_dir, package)
+    if not target:
+        return False
+    record = manifest_files(package).get(PORTABLE_LAUNCHER)
+    exists = os.path.lexists(target)
+    if exists:
+        if not previous_hashes:
+            return False
+        if os.path.islink(target) or not os.path.isfile(target) or sha256_file(target) not in previous_hashes:
+            if not record:
+                raise ApplyError("Cannot downgrade with a custom launcher. Move it out of the app folder first.")
+            return False
+    if not record:
+        if exists:
+            os.remove(target)
+        return exists
+    fd, staged = tempfile.mkstemp(dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, "wb") as dest, open(os.path.join(app_dir, PORTABLE_LAUNCHER), "rb") as src:
+            shutil.copyfileobj(src, dest, DOWNLOAD_CHUNK)
+        if sha256_file(staged) != record.get("sha256"):
+            raise ApplyError("Portable launcher checksum mismatch")
+        if exists:
+            if os.path.islink(target) or sha256_file(target) not in previous_hashes:
+                raise ApplyError("Launcher changed during update")
+            os.replace(staged, target)
+        else:
+            try:
+                if os.name == "nt":
+                    os.rename(staged, target)
+                else:
+                    os.link(staged, target)
+            except FileExistsError:
+                return False
+    finally:
+        try:
+            os.remove(staged)
+        except FileNotFoundError:
+            pass
+    return True
 
 
 # --- helpers ------------------------------------------------------------------
@@ -234,25 +301,30 @@ class Transaction:
         path = native(self.app_dir, rel)
         existed = self.move_aside(rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        temporary = path + ".pyappify-new"
-        with zip_file.open(info) as source, open(temporary, "wb") as target:
-            shutil.copyfileobj(source, target, DOWNLOAD_CHUNK)
-        os.replace(temporary, path)
+        fd, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, "wb") as target, zip_file.open(info) as source:
+                shutil.copyfileobj(source, target, DOWNLOAD_CHUNK)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
         if not existed:
             self.written.append(rel)
 
     def rollback(self):
+        failed = 0
         for rel in reversed(self.written):
             try:
                 os.remove(native(self.app_dir, rel))
-            except OSError:
+            except FileNotFoundError:
                 pass
-        failed = 0
+            except OSError as error:
+                failed += 1
+                self.log.error("Could not remove new file %s: %s", rel, error)
         for rel, backup in reversed(self.moved):
             path = native(self.app_dir, rel)
             try:
-                if os.path.lexists(path):
-                    os.remove(path)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 os.replace(backup, path)
             except OSError as error:
@@ -323,18 +395,45 @@ def _zip_members(zip_file):
             continue
         rel = app_relative(info.filename, prefix)
         if rel is not None:
+            if rel in members:
+                raise ApplyError("Duplicate file in package: {}".format(rel))
             members[rel] = info
     return members
 
 
-def plan_changes(zip_file, old_package):
+def validate_identity(old_package, package, expected_version=None):
+    if not isinstance(package, dict) or package.get("format") != 1:
+        raise ApplyError("Unsupported package format")
+    for field in ("app", "profile", "platform"):
+        if not old_package.get(field) or package.get(field) != old_package[field]:
+            raise ApplyError("Update package has a different {}".format(field))
+    if not package.get("version") or (expected_version is not None and package["version"] != expected_version):
+        raise ApplyError("Unexpected package version")
+
+
+def plan_changes(zip_file, old_package, expected_version=None):
     """(writes, deletes, deleted_dirs, new_package, incremental) for a package."""
     members = _zip_members(zip_file)
     if PACKAGE_FILE not in members:
         raise ApplyError("The update package has no {}".format(PACKAGE_FILE))
     new_package = json.loads(zip_file.read(members[PACKAGE_FILE]).decode("utf-8-sig"))
+    validate_identity(old_package, new_package, expected_version)
+    files = new_package.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ApplyError("Missing package file list")
+    for rel, record in files.items():
+        if (safe_relative(rel) != rel or rel == PACKAGE_FILE or not isinstance(record, dict)
+                or not isinstance(record.get("size"), int) or not isinstance(record.get("sha256"), str)):
+            raise ApplyError("Invalid manifest entry: {}".format(rel))
+    old_files = manifest_files(old_package)
     names = {_zip_name(info.filename): info for info in zip_file.infolist()}
     prefix = app_prefix(names)
+    if prefix.rstrip("/").split("/")[-1] != new_package["app"]:
+        raise ApplyError("Unexpected package folder")
+    declared = set(files) | {PACKAGE_FILE}
+    if not set(members) <= declared:
+        raise ApplyError("Archive includes undeclared app files")
+    removed = {safe_relative(rel) for rel in old_files if rel not in files}
     changes_name = _changes_name(names, prefix)
     if changes_name:
         changes = json.loads(zip_file.read(names[changes_name]).decode("utf-8-sig"))
@@ -343,14 +442,14 @@ def plan_changes(zip_file, old_package):
             found = (app_relative(name, prefix) for name in changes.get(key) or [])
             return [rel for rel in found if rel is not None]
 
-        writes = [rel for rel in rels("added") + rels("modified") if rel in members]
-        if PACKAGE_FILE not in writes:
-            writes.append(PACKAGE_FILE)
-        return writes, rels("deleted"), rels("deleted_dir"), new_package, True
-    writes = [safe_relative(rel) for rel in members]
-    new_files = set(manifest_files(new_package))
-    deletes = [safe_relative(rel) for rel in manifest_files(old_package) if rel not in new_files]
-    return writes, deletes, [], new_package, False
+        writes = set(rels("added") + rels("modified")) | {PACKAGE_FILE}
+        changed = {rel for rel in files if files[rel] != old_files.get(rel)}
+        if not changed <= writes or writes != set(members) or set(rels("deleted")) != removed:
+            raise ApplyError("Incremental contents do not match the manifest")
+        return sorted(writes), sorted(removed), rels("deleted_dir"), new_package, True
+    if set(members) != declared:
+        raise ApplyError("Full archive is missing declared files")
+    return list(members), [safe_relative(rel) for rel in removed], [], new_package, False
 
 
 def unchanged_files(app_dir, new_package, writes, old_package=None):
@@ -411,12 +510,14 @@ def _remove_cache_only_dirs(app_dir, rels, log):
                 log.warning("Could not remove folder %s: %s", rel, error)
 
 
-def apply_package(app_dir, package_path, log, check_incremental_base=True):
+def apply_package(app_dir, package_path, log, check_incremental_base=True, expected_version=None, repair=False):
     """Apply the package at ``package_path``; return the new package metadata."""
     old_package = read_json(os.path.join(app_dir, PACKAGE_FILE))
     backup_dir = os.path.join(app_dir, UPDATE_DIR, "backup-{}".format(int(time.time() * 1000)))
     with zipfile.ZipFile(package_path) as zip_file:
-        writes, deletes, deleted_dirs, new_package, incremental = plan_changes(zip_file, old_package)
+        writes, deletes, deleted_dirs, new_package, incremental = plan_changes(zip_file, old_package, expected_version)
+        if incremental and repair:
+            raise ApplyError("Repair requires a full package")
         log.info("%s package for %s: %d files to write, %d to delete.",
                  "Incremental" if incremental else "Full", new_package.get("version"),
                  len(writes), len(deletes))
@@ -424,7 +525,7 @@ def apply_package(app_dir, package_path, log, check_incremental_base=True):
             check_base(app_dir, old_package, writes, deletes, log)
         if not incremental:
             # A full package repairs: files already right are not rewritten.
-            same = unchanged_files(app_dir, new_package, writes, old_package)
+            same = unchanged_files(app_dir, new_package, writes, None if repair else old_package)
             writes = [rel for rel in writes if rel not in same]
             log.info("%d files are already up to date; writing %d.", len(same), len(writes))
         members = _zip_members(zip_file)
@@ -435,10 +536,15 @@ def apply_package(app_dir, package_path, log, check_incremental_base=True):
             for rel in writes:
                 transaction.write(rel, zip_file, members[rel])
             verify(app_dir, new_package, writes)
+            old_hash = manifest_files(old_package).get(PORTABLE_LAUNCHER, {}).get("sha256")
+            new_hash = manifest_files(new_package).get(PORTABLE_LAUNCHER, {}).get("sha256")
+            if old_hash != new_hash or (repair and new_hash):
+                sync_launcher(app_dir, new_package, (old_hash,) if old_hash else ())
         except Exception:
             log.info("Restoring the previous version's files...")
-            if transaction.rollback():
-                log.info("Restored.")
+            if not transaction.rollback():
+                raise RecoveryRequired("Restore failed. Recovery files retained at {}".format(backup_dir))
+            log.info("Restored.")
             transaction.discard_backup()
             raise
     parents = ["/".join(rel.split("/")[:-1]) for rel in deletes if "/" in rel]
@@ -509,8 +615,11 @@ def run_job(job, log):
 
     updated = False
     try:
-        apply_package(app_dir, job["package_path"], log)
+        apply_package(app_dir, job["package_path"], log, expected_version=version, repair=job.get("repair", False))
         updated = True
+    except RecoveryRequired as error:
+        log.error("%s", error)
+        return False
     except Exception as error:
         log.error("Update failed: %s", error)
         fallback = job.get("full_fallback")
@@ -521,8 +630,11 @@ def run_job(job, log):
                 if not path or not os.path.isfile(path):
                     path = download(fallback["url"], os.path.join(
                         os.path.dirname(job["package_path"]), "full.zip"), fallback.get("sha256"), log)
-                apply_package(app_dir, path, log)
+                apply_package(app_dir, path, log, expected_version=version, repair=job.get("repair", False))
                 updated = True
+            except RecoveryRequired as error:
+                log.error("%s", error)
+                return False
             except Exception as full_error:
                 log.error("The full package failed too: %s", full_error)
 
@@ -531,6 +643,7 @@ def run_job(job, log):
         env = {
             "PYAPPIFY_APP_VERSION": version,
             "PYAPPIFY_APP_STARTING_VERSION": job.get("previous_version") or version,
+            "PYAPPIFY_RESTART_DIR": os.path.abspath(app_dir),
             "PYAPPIFY_UPDATE_NOTE": json.dumps(notes, ensure_ascii=False) if notes else "",
         }
         log.info("Updated to %s.", version)

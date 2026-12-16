@@ -37,17 +37,20 @@ from .self_upgrade import upgrade
 from .shortcut import create_shortcut, refresh_shortcuts
 from .updates import PIP_INDEX_URLS, get_pip_index_config, set_pip_index_url
 from .updates import get_version_list, get_versions, is_local_checkout, update_to_version
-from .package_update import (
-    check_mirrorchyan_cdk,
-    get_update_sources,
-    is_package_install,
-    mirrorchyan_purchase_url,
-    set_mirrorchyan_cdk,
-    set_mirrorchyan_rid,
-    set_update_source,
-)
+from . import _package_install
+from ._package_install import is_package_install
 from .updater_ui import can_show_window as can_show_updater, open_updater
 from .versions import calculate_update_notes, entry_notes, is_greater_version
+
+# Keep the legacy python -m pyappify.package_update entry point importable
+# without runpy executing an already loaded module.
+def __getattr__(name):
+    if name in {"install_portable_launcher", "check_mirrorchyan_cdk", "get_update_sources",
+                "mirrorchyan_purchase_url", "set_mirrorchyan_cdk", "set_mirrorchyan_rid", "set_update_source"}:
+        from . import package_update
+        return getattr(package_update, name)
+    raise AttributeError(name)
+
 
 app_ref = None
 app_version = os.environ.get("PYAPPIFY_APP_VERSION")
@@ -68,21 +71,31 @@ except (ValueError, TypeError):
 
 pyappify_executable = find_pyappify_executable()
 
-if app_version is None and not pyappify_version and not pyappify_executable:
-    from . import package_update as _package_update
+_bundled_dir = _package_install.find_app_dir(environ={})
+if _bundled_dir:
+    # Older run CMDs leave launcher state inherited from a parent process.
+    pyappify_executable = pyappify_version = pid = None
+    pyappify_upgradeable = False
+    _installed = _package_install.installed_version(_bundled_dir)
+    if app_version != _installed:
+        app_version = app_starting_version = _installed
+        update_note = None
+    app_json_path = configure_app_json(os.path.join(_bundled_dir, "app.json"))
 
-    app_version = _package_update.installed_version()
+if app_version is None and not pyappify_version and not pyappify_executable:
+    app_version = _package_install.installed_version()
     if app_version is None:
         # Running from a git clone without the launcher: use the version tag at HEAD.
         from .standalone import detect_app_checkout
 
         app_version, app_ref = detect_app_checkout()
-    else:
-        try:
-            _package_update.remove_leftovers()
-        except Exception:
-            pass
     app_starting_version = app_starting_version or app_version
+
+if is_package_install():
+    try:
+        _package_install.remove_leftovers()
+    except (OSError, ValueError):
+        pass
 
 
 def is_app_updated():

@@ -250,8 +250,10 @@ def build_incremental(url, size, old_package, version, target, timeout, user_age
         remote.prefetch(entry_spans(full, [package_name]))
         new_bytes = full.read(package_name)
         new_package = json.loads(new_bytes.decode("utf-8-sig"))
-        if new_package.get("version") != version:
-            raise RangeError("the full package holds {}, not {}".format(new_package.get("version"), version))
+        try:
+            package_apply.validate_identity(old_package, new_package, version)
+        except package_apply.ApplyError as error:
+            raise RangeError(str(error)) from None
         new_files = new_package.get("files") or {}
         changes = diff_files(old_package.get("files") or {}, new_files)
         writes = changes["added"] + changes["modified"]
