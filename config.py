@@ -9,7 +9,7 @@ from src.task.process_feature import process_feature
 from src.task.redeem_codes import codes_active
 from src.task.task_icons import task_icon
 
-version = "v3.8.32"
+version = "v3.8.33"
 
 
 def _find_most_recently_run_pc_exe():
@@ -158,6 +158,7 @@ monthly_card_config_option = ConfigOption('Monthly Card Config', {
 })
 
 cloud_config_option = ConfigOption('Cloud Game', {
+    'Enable Cloud Game': True,
     'Compat Mode': False,
     'Screen Resolution': '1920x1080',
 }, config_type={
@@ -166,6 +167,7 @@ cloud_config_option = ConfigOption('Cloud Game', {
         'options': ['1920x1080', '1600x900', '1280x720'],
     },
 }, config_description={
+    'Enable Cloud Game': 'Turn off to remove the browser from the device list. Restart OK-WW to apply.',
     'Compat Mode': 'Limit cloud ESC presses to 5 per 10 seconds and 3 per 15 seconds while returning to the main screen.',
     'Screen Resolution': 'Browser viewport size. Restart OK-WW to apply.',
 })
