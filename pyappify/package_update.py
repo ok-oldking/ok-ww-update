@@ -507,9 +507,15 @@ def _index_location(source, package, version):
     return url, url.rsplit("/", 1)[0]
 
 
-# Order of package kinds to try: a prebuilt incremental package, one read
-# from the full package with range requests, then the full package.
-_KIND_ORDER = {"incremental": 0, "ranged": 1, "full": 2}
+def _package_priority(item):
+    # Try prebuilt deltas first. Preserve source preference for the first attempt
+    # at each full package, then fall back to whole downloads if ranges failed.
+    _, _, kind, source, _ = item
+    if kind == "incremental":
+        return 0
+    if kind == "ranged" or source == SOURCE_MIRRORCHYAN:
+        return 1
+    return 2
 
 
 def _package_plan(app_dir, package, version, timeout):
@@ -521,21 +527,23 @@ def _package_plan(app_dir, package, version, timeout):
     plan = []
     notes = []
     errors = []
+    mirror_planned = False
     for source in _ordered_sources(app_dir, _sources(package, _read_settings(app_dir))):
         try:
             if source["type"] == SOURCE_MIRRORCHYAN:
+                if mirror_planned:
+                    continue
                 cdk = _cdk(app_dir)
                 if not cdk:
                     continue
                 data = _mirrorchyan_query(source, package, current, cdk, timeout)
                 if data["version_name"] != version or not data.get("url"):
                     continue
-                if data.get("update_type") == "incremental":
-                    plan.append((data["url"], data.get("sha256"), "incremental", "mirrorchyan", data.get("filesize")))
-                else:
-                    # MirrorChyan's links are valid for a while and answer range requests.
-                    plan.append((data["url"], None, "ranged", "mirrorchyan", data.get("filesize")))
-                    plan.append((data["url"], data.get("sha256"), "full", "mirrorchyan", data.get("filesize")))
+                # Each GET costs CDK quota. Schedule one whole transfer, even for a
+                # range-capable full ZIP or a manifest with multiple mirror entries.
+                kind = "incremental" if data.get("update_type") == "incremental" else "full"
+                plan.append((data["url"], data.get("sha256"), kind, SOURCE_MIRRORCHYAN, data.get("filesize")))
+                mirror_planned = True
                 notes = notes or _note_lines(data.get("release_note"))
                 continue
             index_url, base = _index_location(source, package, version)
@@ -562,8 +570,7 @@ def _package_plan(app_dir, package, version, timeout):
             errors.append("{}: {}".format(source["type"], error))
     if not plan:
         raise PackageUpdateError("No update package for {} ({})".format(version, "; ".join(errors) or "no source"))
-    # Incremental packages from every source first, then the full ones.
-    plan.sort(key=lambda item: _KIND_ORDER[item[2]])
+    plan.sort(key=_package_priority)
     return plan, notes
 
 
@@ -625,7 +632,9 @@ def update_to_version(version, timeout=300, exit_event=None, language=None, star
     for url, sha256, kind, source, size in plan:
         _process._raise_if_exit_requested(exit_event)
         if chosen is not None:
-            if kind == "full":
+            # A successful free download must not leave a paid link for the
+            # applier to fetch on a later installation failure.
+            if kind == "full" and source != SOURCE_MIRRORCHYAN:
                 full_fallback = {"url": url, "sha256": sha256}
                 break
             continue

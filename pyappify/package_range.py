@@ -5,8 +5,9 @@ the installed version can be fetched from the full package without the rest.
 This reads the zip's index and the new version's file list with a few range
 requests, fetches the changed files' bytes (neighbours merged into one
 request) and writes them as an incremental package with ``changes.json``, the
-same package the applier takes from a release. GitHub release downloads and
-MirrorChyan links answer range requests; a server that does not raises
+same package the applier takes from a release. GitHub and HTTP sources can
+use this path. MirrorChyan downloads use one GET to conserve CDK quota.
+A server that does not support ranges raises
 :class:`RangesUnsupported` and the caller downloads the full package.
 """
 
