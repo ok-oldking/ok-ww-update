@@ -9,7 +9,7 @@ from src.task.process_feature import process_feature
 from src.task.redeem_codes import codes_active
 from src.task.task_icons import task_icon
 
-version = "v4.0.0"
+version = "v4.0.1"
 
 
 def _find_most_recently_run_pc_exe():
